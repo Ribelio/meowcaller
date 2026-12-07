@@ -7,6 +7,21 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/relay — `implemented`, NOT VALIDATED live
+
+- A relay that closes a live 1:1 call's connection is dropped from the fanout
+  and redialed (1, 2, 4, 8, 15 s apart) from the call's latest relay data, and
+  a mid-call `<relay>` update dials any relay the fanout lacks. Before, the
+  dead relay stayed in the fanout, every send to it failed, and once the
+  relays carrying the peer had closed (three aborts in 47 s on one live call)
+  neither side heard the other until someone hung up. Whether a relay accepts
+  the original token on a fresh association is not yet seen live.
+- Every inbound `<call>` stanza is logged as `call stanza` with its action,
+  sending device and shape (byte payloads by length only), and the media loop
+  logs `peer audio stopped` / `peer audio resumed` with the relays connected
+  at that moment. A `terminate` with no reason mid-call left no trace of who
+  sent it.
+
 ### engine/signaling — `implemented`
 
 - Offers older than the caller's 90s ring timeout are ignored. On reconnect

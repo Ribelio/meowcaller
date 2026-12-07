@@ -286,6 +286,17 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		return err
 	}
 	defer ch.Close()
+	if !isGroup {
+		recovery := e.recoverRelays(ctx, callID, ch, streamSsrcs)
+		e.mu.Lock()
+		if mm := e.calls[callID]; mm != nil {
+			mm.relays = recovery
+		}
+		e.mu.Unlock()
+		if call != nil {
+			go watchPeerAudio(ctx, e, callID, call, ch)
+		}
+	}
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		ch.allocs[0],
 		rd.relayKeyASCII,
