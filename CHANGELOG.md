@@ -7,6 +7,18 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/caller-signaling — `implemented`
+
+- An outgoing 1:1 call now sends the caller's half of the relay exchange, as a
+  phone does for its own calls: one `<relaylatency>` per relay the offer ack
+  allocated (its `c2r_rtt`, else 40 ms), addressed to the devices the ack
+  lists, and one `<transport p2p-cand-round="1" transport-message-type="1">`
+  to the device that accepts. Both carry an `id` on the `<call>` wrapper, or
+  the server ignores them. Without them a callee that answered over
+  `net medium="2"` sent its own `<transport>`, never had its media routed to
+  us, and heard the caller while the caller heard nothing (whatsapp-rust
+  #1098). The live relay hop has no KAT vector; validation is a live call.
+
 ### signaling/group — `implemented`
 
 - `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
