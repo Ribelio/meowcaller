@@ -1,3 +1,10 @@
+---
+owner: CE
+slug: meowcaller
+about: "fork of purpshell/meowcaller carrying wa-sip's call fixes"
+---
+> Fork note (Ribelio/meowcaller): CE keeps this fork for `~/Villa/wa-sip`; read `~/Villa/KE/comms/AGENTS.md` too. `upstream` is purpshell/meowcaller. wa-sip builds the `wasip-relay` branch: upstream `main` plus the patches upstream has not merged, one commit each, naming its upstream PR. Drop a patch once upstream merges an equivalent. The protocol below is upstream's.
+
 # AGENTS.md — how meowcaller gets built
 
 This library is built **module by module, under human audit, in real time**. The
