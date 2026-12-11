@@ -125,6 +125,7 @@ type engineCall struct {
 	groupEpochTxID    uint32
 	hasGroupEpoch     bool
 	started           bool
+	relays            *relayRecovery     // keeps a live 1:1 call's relays connected
 	cancel            context.CancelFunc // tears down this call's media goroutine
 	waitingRoomCancel context.CancelFunc
 	inviteSelfDevice  groupCallDevice
@@ -933,6 +934,7 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 		return
 	}
 	m.relay = rd
+	recovery := m.relays
 	if !rd.peerJID.IsEmpty() {
 		peerLID = rd.peerJID.String()
 		if peerLID != m.peerLID {
@@ -949,6 +951,15 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 			e.c.log.Info().Str("call_id", callID).Str("peer_lid", peerLID).
 				Msg("rekeyed media to relay-elected peer")
 		}
+	}
+	if recovery != nil {
+		names := make([]string, 0, len(rd.endpoints))
+		for i := range rd.endpoints {
+			names = append(names, rd.endpoints[i].relayName)
+		}
+		e.c.log.Info().Str("call_id", callID).Strs("relays", names).
+			Strs("connected", recovery.f.relayNames()).Msg("mid-call relay update")
+		recovery.sync()
 	}
 	e.maybeStartMedia(callID)
 }
@@ -1328,6 +1339,7 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 	if len(kids) == 0 {
 		return false
 	}
+	e.logCallNode(callNode, &kids[0])
 	if kids[0].Tag == "offer" && offerQueuedTooLong(callNode) {
 		if callID := kids[0].AttrGetter().OptionalString("call-id"); callID != "" {
 			e.markStaleOffer(callID)
