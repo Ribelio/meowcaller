@@ -29,7 +29,9 @@ type relayFanout struct {
 
 	mu     sync.Mutex
 	closed bool
-	live   int
+	// onLost, when set, hears each relay whose connection dies and takes over
+	// closing the fanout once none is left (it may redial first).
+	onLost func(name string, err error)
 }
 
 // fanoutBacklog bounds merged inbound packets awaiting Recv. At 60ms audio
@@ -49,7 +51,6 @@ func newRelayFanout(chans []*relay.RelayMediaChannel, allocs [][]byte, names []s
 		names:   names,
 		packets: make(chan []byte, fanoutBacklog),
 		done:    make(chan struct{}),
-		live:    len(chans),
 	}
 	for _, ch := range chans {
 		go f.readLoop(ch)
@@ -62,7 +63,7 @@ func (f *relayFanout) readLoop(ch *relay.RelayMediaChannel) {
 	for {
 		n, err := ch.Recv(buf)
 		if err != nil {
-			f.readerExited()
+			f.readerExited(ch, err)
 			return
 		}
 		pkt := make([]byte, n)
@@ -78,16 +79,69 @@ func (f *relayFanout) readLoop(ch *relay.RelayMediaChannel) {
 	}
 }
 
-// readerExited closes the fanout once the last relay connection dies, so Recv
+// readerExited drops a dead relay so Send stops writing to it. Without an
+// onLost listener the fanout closes once the last relay is gone, so Recv
 // unblocks with an error instead of waiting on relays that are all gone.
-func (f *relayFanout) readerExited() {
+func (f *relayFanout) readerExited(ch *relay.RelayMediaChannel, err error) {
 	f.mu.Lock()
-	f.live--
-	last := f.live == 0
+	name := ""
+	for i, c := range f.chans {
+		if c != ch {
+			continue
+		}
+		name = f.names[i]
+		// Fresh slices: Send and ResendAllocates iterate copies taken under mu.
+		f.chans = append(append([]*relay.RelayMediaChannel{}, f.chans[:i]...), f.chans[i+1:]...)
+		f.allocs = append(append([][]byte{}, f.allocs[:i]...), f.allocs[i+1:]...)
+		f.names = append(append([]string{}, f.names[:i]...), f.names[i+1:]...)
+		break
+	}
+	last, closed, onLost := len(f.chans) == 0, f.closed, f.onLost
 	f.mu.Unlock()
-	if last {
+	_ = ch.Close()
+	switch {
+	case closed:
+	case onLost != nil:
+		onLost(name, err)
+	case last:
 		f.Close()
 	}
+}
+
+// add joins a newly dialed relay, replacing nothing: a relay is dropped from
+// the fanout when its connection dies. Returns false (and closes ch) when the
+// fanout is already closed.
+func (f *relayFanout) add(ch *relay.RelayMediaChannel, alloc []byte, name string) bool {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		_ = ch.Close()
+		return false
+	}
+	f.chans = append(append([]*relay.RelayMediaChannel{}, f.chans...), ch)
+	f.allocs = append(append([][]byte{}, f.allocs...), alloc)
+	f.names = append(append([]string{}, f.names...), name)
+	f.mu.Unlock()
+	go f.readLoop(ch)
+	return true
+}
+
+// relayNames lists the relays the fanout is connected to now.
+func (f *relayFanout) relayNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.names...)
+}
+
+// closeIfEmpty closes the fanout when no relay is left, ending the media loop.
+func (f *relayFanout) closeIfEmpty() bool {
+	f.mu.Lock()
+	empty := len(f.chans) == 0
+	f.mu.Unlock()
+	if empty {
+		f.Close()
+	}
+	return empty
 }
 
 // Send broadcasts one packet to every relay, succeeding if at least one relay
