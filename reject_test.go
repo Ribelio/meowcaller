@@ -113,8 +113,21 @@ func TestRejectIncludesCountZero(t *testing.T) {
 	}
 }
 
+// terminates keeps the <terminate> stanzas of sent; an accept also sends the
+// caller's <transport>.
+func terminates(sent []waBinary.Node) []waBinary.Node {
+	var out []waBinary.Node
+	for _, node := range sent {
+		if node.GetChildren()[0].Tag == "terminate" {
+			out = append(out, node)
+		}
+	}
+	return out
+}
+
 func assertDismissed(t *testing.T, sent []waBinary.Node, reason string, want ...types.JID) {
 	t.Helper()
+	sent = terminates(sent)
 	if len(sent) != len(want) {
 		t.Fatalf("sent %d terminates, want %d", len(sent), len(want))
 	}
@@ -141,7 +154,7 @@ func TestAcceptFromUnknownIdentityDismissesNoDevice(t *testing.T) {
 		BasicCallMeta: types.BasicCallMeta{From: pn, CallID: "CID", CallCreator: creatorJID()},
 		Data:          &waBinary.Node{Tag: "accept"},
 	})
-	if len(*sent) != 0 {
-		t.Fatalf("an accept from %v dismissed %d rung devices", pn, len(*sent))
+	if n := len(terminates(*sent)); n != 0 {
+		t.Fatalf("an accept from %v dismissed %d rung devices", pn, n)
 	}
 }

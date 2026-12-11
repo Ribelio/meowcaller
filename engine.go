@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,6 +175,9 @@ type engineCall struct {
 	// rungDevices are the callee devices an outgoing 1:1 offer rang. The first
 	// accept or decline takes them to dismiss the others, once.
 	rungDevices []types.JID
+	// callerTransportSent: an outgoing 1:1 call has answered the callee's accept
+	// with its <transport>, once.
+	callerTransportSent bool
 	// An outgoing call's peer has preaccepted, and our first RTP has gone out.
 	// The initial <mute_v2> waits for both.
 	peerPreaccepted bool
@@ -1135,6 +1139,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	}
 	e.mu.Lock()
 	var rekeyPeer func(string) error
+	var transportTo, transportCreator types.JID
 	answeringPeer := ev.From.String()
 	if current := e.calls[ev.CallID]; current != nil {
 		if device, ok := inviteDeviceCapability(ev.From, ev.Data); ok {
@@ -1148,6 +1153,10 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		if answeringPeer != "" && answeringPeer != current.peerLID {
 			current.peerLID = answeringPeer
 			rekeyPeer = current.rekeyPeer
+		}
+		if !current.callerTransportSent {
+			current.callerTransportSent = true
+			transportTo, transportCreator = current.from, current.creator
 		}
 	}
 	e.mu.Unlock()
@@ -1165,6 +1174,9 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		m.call.markPeerAccepted()
 	}
 	e.dismissOtherCalleeDevices(ev.CallID, ev.From, terminateReasonAcceptedElsewhere)
+	if !transportTo.IsEmpty() {
+		e.sendCallerTransport(ev.CallID, transportTo, transportCreator)
+	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
@@ -1176,6 +1188,92 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		"from": ev.From.String(), "platform": ev.RemotePlatform, "video": m.localVideo || m.remoteVideo,
 	})
 	e.maybeStartMedia(ev.CallID)
+}
+
+// sendCallerTransport answers the callee's <accept> with the caller's <transport>, as
+// a phone does when it places a call. A callee that answers over net medium 2 sends
+// its own <transport> and waits for ours; without it the relay never routes the
+// callee's media to us, so the callee hears us and we hear nothing (wa-sip#5pk7).
+// The <call> wrapper needs an id, or the server ignores the stanza.
+func (e *engine) sendCallerTransport(callID string, to, creator types.JID) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/3f8915e8f932abdb2c62f95f154acade06436e85/src/voip/direct_ingress.rs#L442-L458
+	round, messageType := "1", "1"
+	node := signaling.BuildTransport(&signaling.TransportParams{
+		CallID: callID, To: to, CallCreator: creator,
+		P2PCandRound: &round, TransportMessageType: &messageType,
+	})
+	node.Attrs["id"] = e.nextCallNodeID()
+	if err := e.transmitCallNode(context.Background(), node); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("send caller transport failed")
+		return
+	}
+	e.c.log.Info().Str("call_id", callID).Str("to", to.String()).Msg("sent caller transport")
+}
+
+// defaultCallerRelayLatencyMs is the latency a caller announces for a relay whose
+// allocation carries no c2r_rtt measurement.
+const defaultCallerRelayLatencyMs = 40
+
+// announceCallerRelays sends the caller's <relaylatency> for each relay the offer
+// ack allocated, as a phone does for its own calls, addressed to the callee devices
+// the ack lists. The media loop binds every one of them, so the callee's relay
+// election can settle on any. Inbound and group calls announce nothing here.
+func (e *engine) announceCallerRelays(callID string, ack *waBinary.Node) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/3f8915e8f932abdb2c62f95f154acade06436e85/src/voip/facade.rs#L2533-L2603
+	if ackType := ack.AttrGetter().OptionalString("type"); ackType != "" && ackType != "offer" {
+		return
+	}
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m.group || m.direction != CallDirectionOutgoing || m.relay == nil {
+		e.mu.Unlock()
+		return
+	}
+	to, creator, endpoints := m.from, m.creator, m.relay.endpoints
+	e.mu.Unlock()
+	devices := offerAckDevices(ack)
+	names := make([]string, 0, len(endpoints))
+	for i := range endpoints {
+		ep := &endpoints[i]
+		latency := ep.c2rRTTMs
+		if latency == 0 {
+			latency = defaultCallerRelayLatencyMs
+		}
+		node := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
+			CallID: callID, To: to, CallCreator: creator, LatencyMs: latency,
+			RelayName: ep.relayName, AddressBytes: ep.te2, Devices: devices,
+		})
+		node.Attrs["id"] = e.nextCallNodeID()
+		if err := e.transmitCallNode(context.Background(), node); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", callID).Str("relay_name", ep.relayName).Msg("send caller relaylatency failed")
+			return
+		}
+		names = append(names, ep.relayName)
+	}
+	e.c.log.Info().Str("call_id", callID).Strs("relays", names).Int("devices", len(devices)).Msg("announced caller relays")
+}
+
+// offerAckDevices lists the callee devices an offer ack names (<user><device jid>),
+// skipping the <relay> block.
+func offerAckDevices(n *waBinary.Node) []types.JID {
+	var out []types.JID
+	var walk func(*waBinary.Node)
+	walk = func(n *waBinary.Node) {
+		kids := n.GetChildren()
+		for i := range kids {
+			switch c := &kids[i]; c.Tag {
+			case "relay":
+			case "device":
+				if jid := c.AttrGetter().OptionalJID("jid"); jid != nil && !slices.Contains(out, *jid) {
+					out = append(out, *jid)
+				}
+			default:
+				walk(c)
+			}
+		}
+	}
+	walk(n)
+	return out
 }
 
 func inviteDeviceCapability(device types.JID, node *waBinary.Node) (groupCallDevice, bool) {
@@ -1385,6 +1483,7 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 	}
 	e.mu.Unlock()
 	e.onRelay(callID, ack)
+	e.announceCallerRelays(callID, ack)
 }
 
 // onCallRaw inspects a raw <call> node before whatsmeow processes it. It returns true when
@@ -1853,6 +1952,7 @@ type relayEndpoint struct {
 	// crossRegion marks a relay that signs with xtoken_id.
 	c2rRTTMs    uint32
 	crossRegion bool
+	te2         []byte // the raw IPv4:port the caller announces in <relaylatency>
 }
 
 type relayData struct {
@@ -2116,6 +2216,7 @@ func parseRelayData(node *waBinary.Node) *relayData {
 				ipv4: fmt.Sprintf("%d.%d.%d.%d", ab[0], ab[1], ab[2], ab[3]),
 				port: binary.BigEndian.Uint16(ab[4:6]),
 			}},
+			te2: ab,
 		}
 		rd.endpoints = append(rd.endpoints, ep)
 	}
