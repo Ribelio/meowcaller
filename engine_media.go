@@ -138,13 +138,69 @@ func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 	}
 }
 
-// connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning
-// the channel and the allocate bytes (re-sent by the keepalive).
+// connectAndAllocateAll opens a relay DataChannel and sends the STUN allocate
+// on every usable relay in the offer, returning them as one fanout. Phones run
+// client relay election shortly after accept and migrate their media to the
+// offered relay they measured closest; being bound everywhere makes that
+// migration a non-event. The preferred endpoint stays first so anything with
+// primary-relay semantics (the experimental group path) is unchanged.
+//
+// multi=false preserves the original single-relay behavior (group calls). The
+// returned allocate is the first connected relay's, the one the allocation
+// state starts from.
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
+func (e *engine) connectAndAllocateAll(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool, multi bool) (*relayFanout, []byte, error) {
+	primary := getMediaRelayEndpoint(rd, inbound)
+	if primary == nil || len(primary.addresses) == 0 {
+		return nil, nil, fmt.Errorf("relay has no usable endpoint")
+	}
+	targets := []*relayEndpoint{primary}
+	if multi {
+		seen := map[string]bool{fmt.Sprintf("%s:%d", primary.addresses[0].ipv4, primary.addresses[0].port): true}
+		for i := range rd.endpoints {
+			ep := &rd.endpoints[i]
+			if len(ep.addresses) == 0 {
+				continue
+			}
+			key := fmt.Sprintf("%s:%d", ep.addresses[0].ipv4, ep.addresses[0].port)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			targets = append(targets, ep)
+		}
+	}
+
+	var chans []*relay.RelayMediaChannel
+	var allocs [][]byte
+	var names []string
+	for _, ep := range targets {
+		ch, allocate, err := e.connectOneRelay(ctx, rd, ep, streamSsrcs)
+		if err != nil {
+			// Secondary relays failing is survivable; the primary failing with
+			// no fallback is not.
+			e.c.log.Warn().Err(err).Str("relay_name", ep.relayName).Msg("relay connect failed; continuing without it")
+			continue
+		}
+		chans = append(chans, ch)
+		allocs = append(allocs, allocate)
+		names = append(names, ep.relayName)
+	}
+	if len(chans) == 0 {
+		return nil, nil, fmt.Errorf("no relay reachable (%d offered)", len(targets))
+	}
+	e.c.log.Info().Int("connected", len(chans)).Int("offered", len(targets)).Strs("relays", names).Msg("relay fanout established")
+	return newRelayFanout(chans, allocs, names), allocs[0], nil
+}
+
+// connectOneRelay opens the relay DataChannel and sends the STUN allocate for a
+// single endpoint, returning the channel and the allocate bytes (re-sent by the
+// keepalive).
+//
+// NOT VALIDATED: live-relay only.
+func (e *engine) connectOneRelay(ctx context.Context, rd *relayData, ep *relayEndpoint, streamSsrcs [9]uint32) (*relay.RelayMediaChannel, []byte, error) {
 	log := e.c.log
-	ep := getMediaRelayEndpoint(rd, inbound)
 	if ep == nil || len(ep.addresses) == 0 {
 		return nil, nil, fmt.Errorf("relay has no usable endpoint")
 	}
@@ -304,7 +360,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	relayCh, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
+	e.mu.Lock()
+	isGroup := false
+	if mm := e.calls[callID]; mm != nil {
+		isGroup = mm.group
+	}
+	e.mu.Unlock()
+
+	relayCh, allocate, err := e.connectAndAllocateAll(ctx, rd, streamSsrcs, inbound, !isGroup)
 	if err != nil {
 		return err
 	}
@@ -620,7 +683,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 							connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
 							relayTx,
 							func(packet []byte) error {
-								_, sendErr := ch.Send(packet)
+								// Group allocations are relay-specific state; they stay
+								// on the primary relay, matching the pre-fanout behavior.
+								_, sendErr := ch.PrimarySend(packet)
 								return sendErr
 							},
 						)
@@ -642,8 +707,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 			}
 			if !allocateSent {
-				if err := allocateState.SendCurrent(func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+				if f := ch.fanout(); f != nil && !groupMode.Load() {
+					// Allocates embed per-relay tokens, so each relay must be
+					// refreshed with its own payload rather than a broadcast.
+					if err := f.ResendAllocates(); err != nil {
+						return
+					}
+				} else if err := allocateState.SendCurrent(func(packet []byte) error {
+					_, sendErr := ch.PrimarySend(packet)
 					return sendErr
 				}); err != nil {
 					return
@@ -911,6 +982,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 
 	buf := make([]byte, 1500)
+	rtpDedup := newRtpReplayFilter()
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
 	lateAudio := newLateAudioFilter()
 	var lateAudioDropped uint64
@@ -1027,6 +1099,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			rtpInspect++
 		}
 		if !vok {
+			continue
+		}
+		// With bind-to-all, the same packet can arrive once per relay. A
+		// duplicate reaching the playout buffer reads as a zero timestamp delta
+		// and resets it, so drop replays before any processing.
+		if rtpDedup.Duplicate(vh.Ssrc, vh.SequenceNumber) {
 			continue
 		}
 		kind := classifyMediaPayload(vh)
