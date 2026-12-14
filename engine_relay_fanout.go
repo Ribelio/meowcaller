@@ -147,6 +147,11 @@ func (f *relayFanout) closeIfEmpty() bool {
 // Send broadcasts one packet to every relay, succeeding if at least one relay
 // accepted it. The peer reads our stream from whichever relay it elected, and
 // the others simply discard.
+//
+// While a recovery owns the fanout (onLost set), a packet no relay took is
+// dropped, not an error: the audio send loop ends on its first error, so the
+// call would stay one-way after the redial brings a relay back (wa-sip#xy7e).
+// The fanout closes, and Send fails, once the recovery gives up.
 func (f *relayFanout) Send(data []byte) (int, error) {
 	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/edeb31f0427aba896639db503153b777a405eccf/internal/voip/transport/sctprelay.go#L345-L355
 	f.mu.Lock()
@@ -154,7 +159,7 @@ func (f *relayFanout) Send(data []byte) (int, error) {
 		f.mu.Unlock()
 		return 0, errFanoutClosed
 	}
-	chans := f.chans
+	chans, recovering := f.chans, f.onLost != nil
 	f.mu.Unlock()
 
 	sent := false
@@ -167,6 +172,9 @@ func (f *relayFanout) Send(data []byte) (int, error) {
 		sent = true
 	}
 	if !sent {
+		if recovering {
+			return len(data), nil
+		}
 		if lastErr == nil {
 			lastErr = errFanoutClosed
 		}
