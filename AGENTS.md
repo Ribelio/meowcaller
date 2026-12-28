@@ -1,9 +1,14 @@
 ---
-owner: CE
+owner: forks
 slug: meowcaller
 about: "fork of purpshell/meowcaller carrying wa-sip's call fixes"
 ---
-> Fork note (Ribelio/meowcaller): CE keeps this fork for `~/Villa/wa-sip`; read `~/Villa/KE/comms/AGENTS.md` too. `upstream` is purpshell/meowcaller. wa-sip builds the `wasip-relay` branch: upstream `main` plus the patches upstream has not merged, one commit each, naming its upstream PR. Drop a patch once upstream merges an equivalent. The protocol below is upstream's.
+> Fork note. The protocol below is upstream's; these four facts are Paco's.
+>
+> - **Upstream:** purpshell/meowcaller, remote `upstream`.
+> - **Paco's remote:** Ribelio/meowcaller on GitHub, public, remote `origin`.
+> - **Why it exists:** `~/Villa/wa-sip` needs call fixes that upstream has not merged. It builds the `wasip-relay` branch: upstream `main` plus one commit per patch, each naming its upstream PR.
+> - **What would let us drop it:** upstream merges an equivalent of every patch. Drop each patch as that happens.
 
 # AGENTS.md — how meowcaller gets built
 
