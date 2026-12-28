@@ -1,5 +1,4 @@
 ---
-owner: forks
 slug: meowcaller
 about: "fork of purpshell/meowcaller carrying wa-sip's call fixes"
 ---
